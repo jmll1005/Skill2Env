@@ -16,6 +16,7 @@ from .batch import BatchConfig, BatchRunner, create_batch_tracker, discover_skil
 from .generator import (
     DEFAULT_CODEX_VERSION,
     DEFAULT_MAX_CODEX_ATTEMPTS,
+    DEFAULT_MCODE_VERSION,
     DEFAULT_MODEL,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_RETRY_BASE_DELAY_SEC,
@@ -24,6 +25,7 @@ from .generator import (
     ContainerizedCodexRunner,
     GeneratorError,
     default_generator_image,
+    default_mcode_generator_image,
 )
 from .submit import SubmitError, submit_tasks
 from .tracker import RunTracker, default_runs_root, new_run_id
@@ -51,6 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run state directory (default: .skill2env/runs/<run-id>)",
     )
     generate.add_argument(
+        "--agent-backend",
+        choices=("mcode", "codex"),
+        default="mcode",
+        help="Agent CLI backend used for planning/creation (default: mcode; use codex for upstream OpenAI Codex)",
+    )
+    generate.add_argument(
         "--max-tasks-per-skill",
         type=int,
         default=None,
@@ -63,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-parallel-workers",
         type=int,
         default=4,
-        help="Maximum Codex agents (planner + creators) running concurrently across the batch",
+        help="Maximum agent workers (planner + creators) running concurrently across the batch",
     )
     generate.add_argument(
         "--max-task-size-mib",
@@ -76,25 +84,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     generate.add_argument(
         "--model",
-        default=DEFAULT_MODEL,
-        help="Pinned Codex model identifier used by task creators",
+        default=None,
+        help=(
+            "Model identifier for task creators (Codex default: gpt-5.6-sol; "
+            "MCode default: use mcode CLI's configured default, or pass provider/model e.g. minimax/DeepSeek-Flash)"
+        ),
     )
     generate.add_argument(
         "--reasoning-effort",
         choices=REASONING_EFFORTS,
         default=DEFAULT_REASONING_EFFORT,
-        help="Codex reasoning effort used by task creators",
+        help="Reasoning effort used by task creators",
     )
     generate.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
+    generate.add_argument("--mcode-version", default=DEFAULT_MCODE_VERSION)
+    generate.add_argument(
+        "--mcode-data-dir",
+        type=Path,
+        default=Path("~/.minimax"),
+        help="MCode CLI data directory containing config.yaml/auth (default: ~/.minimax)",
+    )
     generate.add_argument(
         "--generator-image",
-        help="Prebuilt Codex image (default builds skill2env's pinned image)",
+        help="Prebuilt generator image (default builds skill2env's pinned Codex or MCode image)",
     )
     generate.add_argument(
         "--auth-json",
         type=Path,
         default=Path("~/.codex/auth.json"),
-        help="Codex auth file created by 'codex login' (default: ~/.codex/auth.json)",
+        help="Codex auth file created by 'codex login' (Codex backend only; default: ~/.codex/auth.json)",
     )
     generate.add_argument("--creator-timeout-sec", type=int, default=3600)
     generate.add_argument(
@@ -182,14 +200,20 @@ def _run_generate(args: argparse.Namespace) -> None:
     )
     if (run_dir / "manifest.json").exists():
         raise SystemExit(f"--run-dir already contains a run: {run_dir}")
-    image = args.generator_image or default_generator_image(args.codex_version)
+    backend = args.agent_backend
+    agent_version = args.mcode_version if backend == "mcode" else args.codex_version
+    model = args.model or (DEFAULT_MODEL if backend == "codex" else "")
+    if backend == "mcode":
+        image = args.generator_image or default_mcode_generator_image(agent_version)
+    else:
+        image = args.generator_image or default_generator_image(agent_version)
     config = BatchConfig(
         input_root=input_root,
         output_root=output_root,
         run_dir=run_dir,
-        model=args.model,
+        model=model,
         reasoning_effort=args.reasoning_effort,
-        codex_version=args.codex_version,
+        codex_version=agent_version,
         generator_image=image,
         max_tasks_per_skill=args.max_tasks_per_skill,
         max_parallel_workers=args.max_parallel_workers,
@@ -285,11 +309,16 @@ def _run_submit(args: argparse.Namespace) -> None:
 
 
 def _make_runner(args: argparse.Namespace, tracker: RunTracker) -> ContainerizedCodexRunner:
+    backend = args.agent_backend
+    agent_version = args.mcode_version if backend == "mcode" else args.codex_version
+    model = args.model or (DEFAULT_MODEL if backend == "codex" else "")
     return ContainerizedCodexRunner(
-        model=args.model,
+        backend=backend,
+        model=model,
         reasoning_effort=args.reasoning_effort,
-        auth_json=args.auth_json,
-        codex_version=args.codex_version,
+        auth_json=args.auth_json if backend == "codex" else None,
+        mcode_data_dir=args.mcode_data_dir,
+        codex_version=agent_version,
         image=args.generator_image,
         creator_timeout_sec=args.creator_timeout_sec,
         tracker=tracker,

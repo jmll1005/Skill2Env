@@ -32,6 +32,7 @@ from .tracker import RunTracker
 
 
 DEFAULT_CODEX_VERSION = "0.146.0"
+DEFAULT_MCODE_VERSION = "0.8.9"
 DEFAULT_MODEL = "gpt-5.6-sol"
 DEFAULT_REASONING_EFFORT = "xhigh"
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -77,6 +78,11 @@ def retryable_codex_error(exc: "GeneratorError") -> bool:
 def default_generator_image(codex_version: str) -> str:
     """Return a cache-busting tag for the bundled generator toolset."""
     return f"skill2env-codex:{codex_version}-{GENERATOR_IMAGE_REVISION}"
+
+
+def default_mcode_generator_image(mcode_version: str) -> str:
+    """Return the image tag for the MiniMax Code generator toolset."""
+    return f"skill2env-mcode:{mcode_version}"
 
 
 class GeneratorError(RuntimeError):
@@ -128,7 +134,9 @@ class ContainerizedCodexRunner:
     def __init__(
         self,
         *,
+        backend: str = "codex",
         auth_json: Optional[Path] = None,
+        mcode_data_dir: Optional[Path] = None,
         model: str = DEFAULT_MODEL,
         reasoning_effort: str = DEFAULT_REASONING_EFFORT,
         codex_version: str = DEFAULT_CODEX_VERSION,
@@ -139,25 +147,38 @@ class ContainerizedCodexRunner:
         max_codex_attempts: int = DEFAULT_MAX_CODEX_ATTEMPTS,
         retry_base_delay_sec: float = DEFAULT_RETRY_BASE_DELAY_SEC,
     ):
-        if not model.strip():
+        backend = backend.strip().lower()
+        if backend not in ("codex", "mcode"):
+            raise ValueError("backend must be 'codex' or 'mcode'")
+        model_text = model.strip() if model else ""
+        if backend == "codex" and not model_text:
             raise ValueError("a pinned Codex model is required")
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"reasoning effort must be one of {REASONING_EFFORTS!r}")
         if not codex_version.strip():
-            raise ValueError("a pinned Codex CLI version is required")
+            raise ValueError("a pinned agent CLI version is required")
         if max_parallel_workers is not None and max_parallel_workers < 1:
             raise ValueError("max_parallel_workers must be positive")
         if max_codex_attempts < 1:
             raise ValueError("max_codex_attempts must be positive")
         if retry_base_delay_sec <= 0:
             raise ValueError("retry_base_delay_sec must be positive")
-        if auth_json is None:
+        if backend == "codex" and auth_json is None:
             raise ValueError("auth_json is required")
-        self.model = model.strip()
+        if backend == "mcode" and mcode_data_dir is None:
+            mcode_data_dir = Path("~/.minimax")
+        self.backend = backend
+        self.model = model_text
         self.reasoning_effort = reasoning_effort
-        self.auth_json = auth_json.expanduser().resolve()
+        self.auth_json = auth_json.expanduser().resolve() if backend == "codex" else None
+        self.mcode_data_dir = (
+            Path(mcode_data_dir).expanduser().resolve() if backend == "mcode" else None
+        )
         self.codex_version = codex_version.strip()
-        self.image = image or default_generator_image(self.codex_version)
+        if backend == "mcode":
+            self.image = image or default_mcode_generator_image(self.codex_version)
+        else:
+            self.image = image or default_generator_image(self.codex_version)
         self._external_image = image is not None
         self.creator_timeout_sec = creator_timeout_sec
         self.tracker = tracker
@@ -188,8 +209,25 @@ class ContainerizedCodexRunner:
             return
         if shutil.which("docker") is None:
             raise GeneratorError("docker_unavailable", "docker is not on PATH")
-        if not self.auth_json.is_file():
-            raise GeneratorError("auth_missing", f"Codex auth file not found: {self.auth_json}")
+        if self.backend == "codex":
+            if not self.auth_json.is_file():
+                raise GeneratorError("auth_missing", f"Codex auth file not found: {self.auth_json}")
+        else:
+            if not self.mcode_data_dir.is_absolute() or not str(self.mcode_data_dir).startswith("/"):
+                raise GeneratorError(
+                    "mcode_profile_invalid",
+                    f"MCode data dir must be an absolute Linux path (WSL): {self.mcode_data_dir}",
+                )
+            if not self.mcode_data_dir.is_dir():
+                raise GeneratorError(
+                    "mcode_profile_missing",
+                    f"MCode data dir not found: {self.mcode_data_dir} (run 'mcode login' first)",
+                )
+            if not any((self.mcode_data_dir / name).exists() for name in ("config.yaml", "auth")):
+                raise GeneratorError(
+                    "mcode_profile_missing",
+                    f"MCode profile looks uninitialized: {self.mcode_data_dir} (run 'mcode login' first)",
+                )
 
         inspect = _host_command(["docker", "image", "inspect", self.image], timeout=60)
         if inspect.returncode != 0:
@@ -200,13 +238,19 @@ class ContainerizedCodexRunner:
                         "generator_image_pull_failed", _bounded_output(pull, 8000)
                     )
             else:
-                dockerfile = Path(__file__).with_name("generator.Dockerfile")
+                if self.backend == "mcode":
+                    dockerfile = Path(__file__).with_name("generator-mcode.Dockerfile")
+                    build_args = ["--build-arg", f"MCODE_VERSION={self.codex_version}"]
+                    entrypoint = "mcode"
+                else:
+                    dockerfile = Path(__file__).with_name("generator.Dockerfile")
+                    build_args = ["--build-arg", f"CODEX_VERSION={self.codex_version}"]
+                    entrypoint = "codex"
                 build = _host_command(
                     [
                         "docker",
                         "build",
-                        "--build-arg",
-                        f"CODEX_VERSION={self.codex_version}",
+                        *build_args,
                         "--tag",
                         self.image,
                         "--file",
@@ -219,9 +263,11 @@ class ContainerizedCodexRunner:
                     raise GeneratorError(
                         "generator_image_build_failed", _bounded_output(build, 12000)
                     )
+        else:
+            entrypoint = "mcode" if self.backend == "mcode" else "codex"
 
         version = _host_command(
-            ["docker", "run", "--rm", "--entrypoint", "codex", self.image, "--version"],
+            ["docker", "run", "--rm", "--entrypoint", entrypoint, self.image, "--version"],
             timeout=60,
         )
         if version.returncode != 0:
@@ -234,7 +280,8 @@ class ContainerizedCodexRunner:
             )
         if self._external_image:
             self.codex_version = reported or self.codex_version
-        self._ensure_shared_codex_home()
+        if self.backend == "codex":
+            self._ensure_shared_codex_home()
         self._prepared = True
 
     def _ensure_shared_codex_home(self) -> Path:
@@ -529,60 +576,108 @@ class ContainerizedCodexRunner:
         # by the host process that authors task.toml afterward.
         home_dir = workspace / ".codex-home"
         home_dir.mkdir(parents=True, exist_ok=True)
-        shared_codex_home = self._ensure_shared_codex_home()
-        command = [
-            "docker",
-            "run",
-            "--rm",
-            "--interactive",
-            # Codex's managed workspace-write sandbox uses a nested user
-            # namespace on Linux. Docker's default seccomp profile blocks the
-            # required unshare syscall, so allow the inner bwrap sandbox to
-            # establish its own restrictions. The container still runs as the
-            # host uid/gid and receives only the workspace and Codex state
-            # mounts below.
-            "--security-opt",
-            "seccomp=unconfined",
-            "--security-opt",
-            "apparmor=unconfined",
-            *_docker_user_args(),
-            "--mount",
-            f"type=bind,src={workspace},dst={workspace}",
-            "--mount",
-            f"type=bind,src={shared_codex_home},dst={CONTAINER_CODEX_HOME}",
-            # auth.json is mounted read-write and shared so Codex can safely
-            # persist rotated refresh tokens. CODEX_HOME remains beyond the
-            # workspace-write sandbox.
-            "--mount",
-            f"type=bind,src={self.auth_json},dst={CONTAINER_CODEX_HOME / 'auth.json'}",
-            "--workdir",
-            str(workspace),
-            "--env",
-            f"HOME={home_dir}",
-            "--env",
-            f"CODEX_HOME={CONTAINER_CODEX_HOME}",
-            self.image,
-            "--sandbox",
-            "workspace-write",
-            "--search",
-            "exec",
-            "--model",
-            self.model,
-            "--config",
-            f'model_reasoning_effort="{self.reasoning_effort}"',
-            "--config",
-            'service_tier="fast"',
-            "--config",
-            "features.fast_mode=true",
-            "--config",
-            "sandbox_workspace_write.network_access=true",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--json",
-            "--output-last-message",
-            str(output_path),
-            "-",
-        ]
+        if self.backend == "mcode":
+            # MiniMax Code backend: run mcode exec in an isolated container with
+            # the host MCode profile mounted read-write for OAuth refresh/session state.
+            command = [
+                "docker",
+                "run",
+                "--rm",
+                "--interactive",
+                "--security-opt",
+                "seccomp=unconfined",
+                "--security-opt",
+                "apparmor=unconfined",
+                *_docker_user_args(),
+                "--mount",
+                f"type=bind,src={workspace},dst={workspace}",
+                # MCode's OAuth record key hashes the auth directory path, so the
+                # profile must be mounted at the same absolute path as on the host.
+                "--mount",
+                f"type=bind,src={self.mcode_data_dir},dst={self.mcode_data_dir}",
+                "--workdir",
+                str(workspace),
+                "--env",
+                f"HOME={home_dir}",
+                "--env",
+                f"MINIMAX_DATA_DIR={self.mcode_data_dir}",
+                self.image,
+                "exec",
+                "--cwd",
+                str(workspace),
+                "--permission",
+                "full",
+                "--input",
+                "-",
+                "--output-format",
+                "stream-json",
+                "--output-last-message",
+                str(output_path),
+                "--prompt-mode",
+                "coding",
+                "--no-ptc",
+                "--timeout",
+                f"{max(1, int(timeout))}s",
+            ]
+            if self.model:
+                command += ["--model", self.model]
+            if self.reasoning_effort:
+                command += ["--effort", self.reasoning_effort]
+        else:
+            shared_codex_home = self._ensure_shared_codex_home()
+            command = [
+                "docker",
+                "run",
+                "--rm",
+                "--interactive",
+                # Codex's managed workspace-write sandbox uses a nested user
+                # namespace on Linux. Docker's default seccomp profile blocks the
+                # required unshare syscall, so allow the inner bwrap sandbox to
+                # establish its own restrictions. The container still runs as the
+                # host uid/gid and receives only the workspace and Codex state
+                # mounts below.
+                "--security-opt",
+                "seccomp=unconfined",
+                "--security-opt",
+                "apparmor=unconfined",
+                *_docker_user_args(),
+                "--mount",
+                f"type=bind,src={workspace},dst={workspace}",
+                "--mount",
+                f"type=bind,src={shared_codex_home},dst={CONTAINER_CODEX_HOME}",
+                # auth.json is mounted read-write and shared so Codex can safely
+                # persist rotated refresh tokens. CODEX_HOME remains beyond the
+                # workspace-write sandbox.
+                "--mount",
+                f"type=bind,src={self.auth_json},dst={CONTAINER_CODEX_HOME / 'auth.json'}",
+                "--workdir",
+                str(workspace),
+                "--env",
+                f"HOME={home_dir}",
+                "--env",
+                f"CODEX_HOME={CONTAINER_CODEX_HOME}",
+                self.image,
+                "--sandbox",
+                "workspace-write",
+                "--search",
+                "exec",
+                "--model",
+                self.model,
+                "--config",
+                f'model_reasoning_effort="{self.reasoning_effort}"',
+                "--config",
+                'service_tier="fast"',
+                "--config",
+                "features.fast_mode=true",
+                "--config",
+                "sandbox_workspace_write.network_access=true",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--json",
+                "--output-last-message",
+                str(output_path),
+                "-",
+            ]
         durable_stdout = None
         durable_stderr = None
         if self.tracker is not None:

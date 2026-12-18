@@ -145,6 +145,14 @@ Without this, every creator shell command fails with
 
 
 
+## MiniMax Code (mcode) backend (community adaptation)
+
+This adaptation adds an alternative `--agent-backend mcode` that uses the open-source
+[MiniMax Code](https://github.com/MiniMax-AI/minimax-code) CLI (`mcode`) instead of OpenAI Codex
+for planner/creator agents. The upstream Codex path remains available with
+`--agent-backend codex`. See [MCODE.md](MCODE.md) for setup, implementation notes and the
+verified smoke-test result.
+
 ## License
 
 Project-owned source is licensed under [Apache-2.0](LICENSE). See the
